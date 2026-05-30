@@ -147,7 +147,7 @@
         if (t.bind_btn) document.getElementById('bindReferrerBtn') && (document.getElementById('bindReferrerBtn').innerText = t.bind_btn);
         if (t.copy_btn) document.getElementById('copyLinkBtn') && (document.getElementById('copyLinkBtn').innerText = t.copy_btn);
     }
-    // 修复语言切换事件在部分移动端不触发：同时监听 change 和 click
+    // 语言切换事件（移动端兼容）
     const langSelect = document.getElementById('langSelect');
     if (langSelect) {
         const langHandler = (e) => setLanguage(e.target.value);
@@ -182,6 +182,13 @@
     function showMessage(elId, msg, isError = false) { const el = document.getElementById(elId); if (el) { el.innerHTML = `<span style="color: ${isError ? '#ff7b72' : '#7effb3'}">${msg}</span>`; setTimeout(() => { if(el) el.innerHTML = ''; }, 8000); } }
     function showProgress(text, show = true) { const el = document.getElementById('buyProgress'); if (el) { el.style.display = show ? 'block' : 'none'; el.innerText = text; } }
 
+    // 检测钱包 Provider（兼容欧易/币安/TP/MetaMask）
+    function detectProvider() {
+        if (window.okxwallet) return window.okxwallet;
+        if (window.BinanceChain) return window.BinanceChain;
+        return window.ethereum;
+    }
+
     // 刷新所有数据
     async function refreshAllData() {
         if (!userAddress || !tokenContract) return;
@@ -194,7 +201,6 @@
             const usdtFmt = formatDecimals(usdtBal, usdtDec);
             document.getElementById('usdtBalanceHome') && (document.getElementById('usdtBalanceHome').innerText = usdtFmt);
             
-            // IDO 信息
             if (idoContract) {
                 const start = await idoContract.startTime(); const end = await idoContract.endTime(); const rate = await idoContract.rate();
                 const total = await idoContract.totalIDOAmount(); const sold = await idoContract.soldAmount(); const remaining = await idoContract.getRemainingTokens();
@@ -217,14 +223,12 @@
                 document.getElementById('myReferrer').innerHTML = (idoReferrer === ethers.constants.AddressZero) ? '未绑定' : idoReferrer.slice(0,6)+'...'+idoReferrer.slice(-4);
                 document.getElementById('inviteLink').innerHTML = window.location.origin + window.location.pathname + '?ref=' + userAddress;
             }
-            // 矿机待领取
             if (miningContract) {
                 const pending = await miningContract.getPendingDailyReward(userAddress);
                 const pendingFmt = formatDecimals(pending, 18);
                 document.getElementById('pendingMiningReward') && (document.getElementById('pendingMiningReward').innerText = pendingFmt);
                 document.getElementById('pendingMiningRewardHome') && (document.getElementById('pendingMiningRewardHome').innerText = pendingFmt);
             }
-            // 团队
             if (teamContract) {
                 const teamPendingWei = await teamContract.getPendingTeamReward(userAddress);
                 const teamFmt = formatDecimals(teamPendingWei, 18);
@@ -241,7 +245,6 @@
                 }
                 document.getElementById('teamRates') && (document.getElementById('teamRates').innerHTML = ratesHtml);
             }
-            // 公会部分（修复会长检测）
             if (guildContract) {
                 let guildId = await guildContract.userGuild(userAddress);
                 if (guildId.eq(0)) {
@@ -271,7 +274,6 @@
                 }
             }
 
-            // 平台数据
             const decimals = await tokenContract.decimals();
             const miningBal = await tokenContract.balanceOf(CONFIG.mining);
             document.getElementById('miningBalanceHome') && (document.getElementById('miningBalanceHome').innerText = formatDecimals(miningBal, decimals));
@@ -480,22 +482,35 @@
         }
     };
 
-    // 连接钱包（兼容十六进制链ID）
+    // 连接钱包（兼容欧易/币安/TP/MetaMask）
     async function connectWallet() {
-        if (!window.ethereum) { alert('安装MetaMask'); return; }
+        const providerInstance = detectProvider();
+        if (!providerInstance) {
+            alert('未检测到钱包，请安装 MetaMask 或使用欧易/币安 Web3 钱包');
+            return;
+        }
         try {
-            await window.ethereum.request({ method: 'eth_requestAccounts' });
-            provider = new ethers.providers.Web3Provider(window.ethereum);
-            const network = await provider.getNetwork();
+            // 请求账户授权
+            await providerInstance.request({ method: 'eth_requestAccounts' });
+            const web3Provider = new ethers.providers.Web3Provider(providerInstance);
+            const network = await web3Provider.getNetwork();
             let chainId = network.chainId;
             if (typeof chainId === 'string' && chainId.startsWith('0x')) {
                 chainId = parseInt(chainId, 16);
             }
             if (chainId !== CONFIG.chainId) {
-                alert(`请切换到 Polygon 主网 (Chain ID: ${CONFIG.chainId})`);
-                return;
+                // 尝试自动切换网络
+                try {
+                    await providerInstance.request({
+                        method: 'wallet_switchEthereumChain',
+                        params: [{ chainId: `0x${CONFIG.chainId.toString(16)}` }],
+                    });
+                } catch (switchError) {
+                    alert(`请手动切换到 Polygon 主网 (Chain ID: ${CONFIG.chainId})`);
+                    return;
+                }
             }
-            signer = provider.getSigner();
+            signer = web3Provider.getSigner();
             userAddress = await signer.getAddress();
             document.getElementById('walletInfo').innerHTML = `📍 ${userAddress.slice(0,6)}...${userAddress.slice(-4)}`;
             document.getElementById('connectBtn').innerHTML = '✅ 已连接';
@@ -519,7 +534,10 @@
 
             if (refreshTimer) clearInterval(refreshTimer);
             refreshTimer = setInterval(async () => { if(userAddress) await refreshAllData(); await renderMyMiners(); }, 30000);
-        } catch(e) { console.error(e); alert('连接失败'); }
+        } catch(e) {
+            console.error(e);
+            alert('连接钱包失败，请重试');
+        }
     }
     document.getElementById('connectBtn').onclick = connectWallet;
 
@@ -573,6 +591,9 @@
 
     window.ethereum?.on('chainChanged',()=>window.location.reload());
     window.ethereum?.on('accountsChanged',()=>connectWallet());
+    // 对于欧易/币安钱包，也需要监听账户切换
+    if (window.okxwallet) window.okxwallet.on('accountsChanged', () => connectWallet());
+    if (window.BinanceChain) window.BinanceChain.on('accountsChanged', () => connectWallet());
 </script>
 </body>
 </html>
